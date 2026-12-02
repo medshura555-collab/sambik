@@ -151,6 +151,120 @@ def main():
     print_table8(scan, best)
     print(f"\nвремя {time.time() - t0:.0f} с")
 
+from sklearn.decomposition import PCA
+from scipy.stats import chi2_contingency
+
+PCA_SAMPLE_PLOT = 5_000
+GROUP_COL = "passenger_group"
+LABELS = {
+    "pickup_zone_freq": "частая зона посадки",
+    "dropoff_zone_freq": "частая зона высадки",
+    "time_of_day_ночь": "поездка ночью",
+    "time_of_day_утро": "поездка утром",
+    "time_of_day_день": "поездка днём",
+    "time_of_day_вечер": "поездка вечером",
+    "passenger_group_1 пасс.": "один пассажир",
+    "passenger_group_2 пасс.": "два пассажира",
+    "passenger_group_3–6 пасс.": "3–6 пассажиров",
+    "passenger_group_прочие": "прочие пассажиры",
+    "year": "год",
+    "month": "месяц",
+    "day_of_week": "день недели",
+    "is_weekend": "выходной",
+    "hour_sin": "час (sin)",
+    "hour_cos": "час (cos)",
+    "month_sin": "месяц (sin)",
+    "month_cos": "месяц (cos)",
+    "group_count": "размер группы пассажиров",
+    "group_median_distance_km": "медиана расстояния группы",
+    "distance_dev_km": "отклонение расстояния от медианы группы",
+    "text_len_chars": "длина описания",
+    "flag_word_night": "слово «ночь» в описании",
+    "flag_word_evening": "слово «вечер» в описании",
+    "pickup_longitude": "долгота посадки",
+    "passenger_count": "число пассажиров",
+}
+
+
+def final_fit(df, k):
+    """Тот же отбор строк и признаков, что в make_matrix, с сохранением привязки к записям."""
+    X = pd.get_dummies(df.drop(columns=[ID_COL, TARGET]), columns=CAT_COLS, dtype=float)
+    ok = X.notna().all(axis=1).to_numpy()
+    d = df.loc[ok].reset_index(drop=True)
+    X = X.loc[ok].reset_index(drop=True)
+    Xs = StandardScaler().fit_transform(X)
+    km = KMeans(n_clusters=k, n_init=10, random_state=SEED).fit(Xs)
+    d["cluster"] = km.labels_
+    return d, X, Xs
+
+
+def plot_pca(Xs, labels, show=False):
+    pca = PCA(random_state=SEED).fit(Xs)
+    ratio = pca.explained_variance_ratio_
+    cum = np.cumsum(ratio)
+    Z = pca.transform(Xs)
+    rng = np.random.default_rng(SEED)
+    idx = rng.choice(len(Z), size=min(PCA_SAMPLE_PLOT, len(Z)), replace=False)
+
+    PLOTS.mkdir(parents=True, exist_ok=True)
+    path = PLOTS / "clusters_pca.png"
+    fig, ax = plt.subplots(1, 2, figsize=(13, 5))
+    m = min(10, len(ratio))
+    x = np.arange(1, m + 1)
+    ax[0].bar(x, ratio[:m] * 100, color="tab:blue", label="доля компоненты")
+    ax[0].plot(x, cum[:m] * 100, "o-", color="tab:orange", label="накопленная доля")
+    ax[0].set(title="Доля объяснённой дисперсии (PCA)",
+              xlabel="Номер главной компоненты, шт.",
+              ylabel="Доля дисперсии, %")
+    ax[0].set_xticks(x)
+    ax[0].legend()
+    ax[0].grid(alpha=0.3)
+
+    sc = ax[1].scatter(Z[idx, 0], Z[idx, 1], c=labels[idx], cmap="tab10", s=6, alpha=0.6)
+    ax[1].set(title=f"Кластеры в плоскости двух главных компонент (выборка {len(idx):,})".replace(",", " "),
+              xlabel=f"PC1, доля дисперсии {fmt(ratio[0] * 100, 1)} %",
+              ylabel=f"PC2, доля дисперсии {fmt(ratio[1] * 100, 1)} %")
+    ax[1].legend(*sc.legend_elements(), title="Кластер", fontsize=8)
+    ax[1].grid(alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    print(f"рисунок: {path}")
+    print(f"доля дисперсии PC1 + PC2: {fmt(cum[1] * 100, 1)} %")
+    return pca
+
+
+def passport(d, X, Xs, top=3):
+    """Паспорт кластера: размер, медиана тарифа, признаки с наибольшим отклонением от среднего."""
+    z = pd.DataFrame(Xs, columns=X.columns)
+    z["cluster"] = d["cluster"].to_numpy()
+    means = z.groupby("cluster").mean()
+    out = []
+    for c in means.index:
+        m = means.loc[c]
+        order = m.abs().sort_values(ascending=False).index[:top]
+        feats = [f"{LABELS.get(f, f)} ({'выше' if m[f] > 0 else 'ниже'} среднего)" for f in order]
+        sub = d[d["cluster"] == c]
+        out.append({
+            "Кластер": int(c),
+            "Размер, %": round(len(sub) / len(d) * 100, 1),
+            "Отличительные признаки": "; ".join(feats),
+            "Медиана цели": round(sub[TARGET].median(), 2),
+        })
+    return pd.DataFrame(out)
+
+
+def crosstab_check(d, group_col=GROUP_COL):
+    ct = pd.crosstab(d["cluster"], d[group_col])
+    pct = pd.crosstab(d["cluster"], d[group_col], normalize="index") * 100
+    chi2, p, dof, _ = chi2_contingency(ct)
+    n = ct.values.sum()
+    v = np.sqrt(chi2 / (n * (min(ct.shape) - 1)))
+    return ct, pct, v
 
 if __name__ == "__main__":
     main()
