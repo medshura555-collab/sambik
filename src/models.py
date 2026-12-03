@@ -163,6 +163,96 @@ def main():
     save_trees(fit_reg, fit_clf)
     print(f"\nвремя {time.time() - t0:.0f} с")
 
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.metrics import mean_absolute_error
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.tree import DecisionTreeRegressor
+
+DEPTHS = [1, 2, 4, 8, 16, None]
+
+
+def depth_curve(X_tr, y_tr, X_te, y_te, depths=DEPTHS):
+    """MAE на обучающей и тестовой частях для деревьев разной глубины."""
+    pre = ColumnTransformer(
+        [("cat", OneHotEncoder(handle_unknown="ignore"), CAT_COLS)],
+        remainder="passthrough",
+    )
+    rows = []
+    for depth in depths:
+        pipe = Pipeline([
+            ("pre", pre),
+            ("tree", DecisionTreeRegressor(max_depth=depth, random_state=SEED)),
+        ])
+        pipe.fit(X_tr, y_tr)
+        rows.append({
+            "Глубина": "без ограничения" if depth is None else depth,
+            "Обучающая MAE": mean_absolute_error(y_tr, pipe.predict(X_tr)),
+            "Тестовая MAE": mean_absolute_error(y_te, pipe.predict(X_te)),
+        })
+    return pd.DataFrame(rows)
+
+import json
+from pathlib import Path
+
+import joblib
+from sklearn.base import clone
+from sklearn.inspection import permutation_importance
+
+MODELS_DIR = Path("E:/laba_results/models")
+TOP_N = 10
+N_REPEATS = 5
+
+
+def top_importance(pipe, X_te, y_te, scoring, names):
+    """Топ-N признаков по перестановочной важности на тестовой части."""
+    res = permutation_importance(
+        pipe, X_te, y_te, scoring=scoring,
+        n_repeats=N_REPEATS, random_state=SEED, n_jobs=1,
+    )
+    order = res.importances_mean.argsort()[::-1][:TOP_N]
+    return [
+        {
+            "признак": names[i],
+            "важность": float(res.importances_mean[i]),
+            "разброс": float(res.importances_std[i]),
+        }
+        for i in order
+    ]
+
+
+def run_step13():
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+    df, total = load_sample()
+    d, X, feat = make_xy(df)
+    num_cols = [c for c in feat if c not in CAT_COLS]
+    X_tr, X_te, yr_tr, yr_te, yc_tr, yc_te = split(d, X)
+    reg, clf = build_models(num_cols)
+
+    best_reg = clone(reg["Деревья"]).fit(X_tr, yr_tr)
+    best_clf = clone(clf["Деревья"]).fit(X_tr, yc_tr)
+    joblib.dump(best_reg, MODELS_DIR / "regressor.joblib")
+    joblib.dump(best_clf, MODELS_DIR / "classifier.joblib")
+
+    names = list(X_te.columns)
+    imp = {
+        "регрессия, MAE": top_importance(
+            best_reg, X_te, yr_te, "neg_mean_absolute_error", names),
+        "классификация, F1 macro": top_importance(
+            best_clf, X_te, yc_te, "f1_macro", names),
+    }
+    with open(MODELS_DIR / "importance.json", "w", encoding="utf-8") as f:
+        json.dump(imp, f, ensure_ascii=False, indent=2)
+
+    print(f"записей в выборке: {len(d)}; обучение: {len(X_tr)}; тест: {len(X_te)}")
+    for task, rows in imp.items():
+        print(f"\n{task}:")
+        for r in rows[:5]:
+            print(f"  {r['признак']}: {r['важность']:.4f} ± {r['разброс']:.4f}")
+    print(f"\nмодели и importance.json сохранены в {MODELS_DIR}")
+
 
 if __name__ == "__main__":
-    main()
+    run_step13()
